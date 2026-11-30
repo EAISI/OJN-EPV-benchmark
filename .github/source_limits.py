@@ -6,11 +6,16 @@ source files directly inside it, unless it was already that long or full:
 a longer file may only shrink, until it is split by responsibility, and a
 fuller folder may only lose files, until they are grouped into subfolders
 by domain or responsibility. A renamed file keeps the length it had.
-Skipped: node_modules/, vendor/, third_party/, docs/, *.min.* and what
+Source is code, markup, styles, SQL, YAML, TeX, build and infrastructure
+files and extensionless scripts with a #! line. Skipped: node_modules/,
+vendor/, third_party/, docs/, *.min.*, pnpm-lock.yaml and what
 .gitattributes marks linguist-vendored, linguist-generated or
-linguist-documentation. Agents read a long file in pieces and miss what
-is already in it, files grow where agents work and flat folders hide what
-exists, so these limits are checks rather than advice (user, 30 Nov 2026).
+linguist-documentation. Files a tool keeps in one flat folder
+(migrations) can be marked flat-folder:
+they keep the line limit but do not count toward their folder. Agents
+read a long file in pieces and miss what is already in it, files grow
+where agents work and flat folders hide what exists, so these limits are
+checks rather than advice (user, 30 Nov 2026).
 
   python3 .github/source_limits.py       staged changes against HEAD
                                          (the pre-commit hook)
@@ -18,9 +23,9 @@ exists, so these limits are checks rather than advice (user, 30 Nov 2026).
   exit 0 within the limits, 1 a file or folder over one, 2 a usage or
   Git error
 
-Every AIFAA repository carries an identical copy, formatted to pass each
-repository's formatters; the master copy and its tests are in the
-agent-setup repository's hooks/ folder.
+Every AIFAA and personal repository carries an identical copy, formatted
+to pass each repository's formatters; the master copy and its tests are in
+the agent-setup repository's hooks/ folder.
 """
 
 from __future__ import annotations
@@ -81,7 +86,18 @@ SOURCE_SUFFIXES = {
     ".tf",
     ".hcl",
     ".dockerfile",
+    ".sql",
+    ".mk",
+    ".yml",
+    ".yaml",
+    ".gradle",
+    ".tex",
+    ".sty",
+    ".cls",
 }
+REGULAR_FILE_MODES = {"100644", "100755"}
+GENERATED_NAMES = {"pnpm-lock.yaml"}
+SOURCE_NAMES = {"dockerfile", "makefile", "gnumakefile"}
 SKIPPED_DIRS = {
     "node_modules",
     "vendor",
@@ -95,6 +111,7 @@ NOT_SOURCE_ATTRIBUTES = [
     "linguist-generated",
     "linguist-documentation",
 ]
+FLAT_FOLDER_ATTRIBUTE = "flat-folder"
 HINT = (
     f"Split a long file by responsibility into files of at most "
     f"{LINE_LIMIT} lines, and group a full folder's files into subfolders "
@@ -130,35 +147,49 @@ def changed_files(
     old_rev: str,
     staged: bool,
 ) -> list[tuple[str | None, str]]:
-    """(old path, None when added; new path) of each changed file."""
-    args = ["diff", "--no-ext-diff", "-z", "--name-status", "-M"]
+    """(old path, None when added; new path) of each changed regular file.
+
+    Submodule pointers and symbolic links are not files to measure.
+    """
+    args = ["diff", "--no-ext-diff", "-z", "--raw", "-M"]
     args.append("--diff-filter=AMR")
     args += ["--cached", old_rev] if staged else [old_rev, "HEAD"]
     fields = nul_split(git(*args))
     changes: list[tuple[str | None, str]] = []
     i = 0
     while i < len(fields):
-        status = fields[i]
+        # ":old_mode new_mode old_sha new_sha status", then the path(s)
+        meta = fields[i].split(" ")
+        old_mode, new_mode, status = meta[0][1:], meta[1], meta[4]
+        old: str | None
         if status.startswith("R"):
-            changes.append((fields[i + 1], fields[i + 2]))
+            old, new = fields[i + 1], fields[i + 2]
             i += 3
         else:
             old = fields[i + 1] if status == "M" else None
-            changes.append((old, fields[i + 1]))
+            new = fields[i + 1]
             i += 2
+        if new_mode not in REGULAR_FILE_MODES:
+            continue
+        if old_mode not in REGULAR_FILE_MODES:
+            old = None
+        changes.append((old, new))
     return changes
 
 
-def is_source(path: str) -> bool:
+def source_by_name(path: str) -> bool | None:
+    """Whether a path is source by its name; None for a file without a
+    suffix, which is source when it starts with a #! line."""
     p = PurePosixPath(path)
-    name = p.name.lower()
-    dockerfile = name == "dockerfile" or name.startswith("dockerfile.")
-    if p.suffix.lower() not in SOURCE_SUFFIXES and not dockerfile:
-        return False
-    if ".min." in name:
-        return False
     folders = {part.lower() for part in p.parts[:-1]}
-    return not SKIPPED_DIRS & folders
+    name = p.name.lower()
+    if SKIPPED_DIRS & folders or ".min." in name or name in GENERATED_NAMES:
+        return False
+    if name in SOURCE_NAMES or name.startswith("dockerfile."):
+        return True
+    if p.suffix.lower() in SOURCE_SUFFIXES:
+        return True
+    return None if not p.suffix and not name.startswith(".") else False
 
 
 def folder_of(path: str) -> str:
@@ -172,16 +203,26 @@ class Snapshot:
         self.rev = rev
         self.staged_attributes = staged_attributes
         self.skipped: dict[str, bool] = {}
+        self.flat: dict[str, bool] = {}
 
     def blob(self, path: str) -> str:
         return f":{path}" if self.rev is None else f"{self.rev}:{path}"
+
+    def is_source(self, path: str) -> bool:
+        by_name = source_by_name(path)
+        if by_name is not None:
+            return by_name
+        return self.read(path).startswith(b"#!")
+
+    def read(self, path: str) -> bytes:
+        return git("cat-file", "blob", self.blob(path))
 
     def line_count(self, path: str) -> int | None:
         """Lines like awk's NR (an unterminated last line counts).
 
         None for a binary file.
         """
-        data = git("cat-file", "blob", self.blob(path))
+        data = self.read(path)
         if b"\0" in data:
             return None
         unterminated = 1 if data and not data.endswith(b"\n") else 0
@@ -191,35 +232,47 @@ class Snapshot:
         """The files directly inside a folder ("." is the root)."""
         spec = [] if folder == "." else ["--", f"{folder}/"]
         if self.rev is None:
-            paths = nul_split(git("ls-files", "-z", *spec))
+            entries = nul_split(git("ls-files", "-z", "-s", *spec))
         else:
             entries = nul_split(git("ls-tree", "-z", self.rev, *spec))
-            paths = []
-            for entry in entries:
-                info, path = entry.split("\t", 1)
-                if info.split(" ")[1] == "blob":
-                    paths.append(path)
+        paths = []
+        for entry in entries:
+            # "mode sha stage" (index) or "mode type sha" (tree), tab, path
+            info, path = entry.split("\t", 1)
+            if info.split(" ")[0] in REGULAR_FILE_MODES:
+                paths.append(path)
         return [path for path in paths if folder_of(path) == folder]
 
     def sources(self, paths: list[str]) -> list[str]:
         """The paths that are source: not skipped by name or attribute."""
-        paths = [path for path in paths if is_source(path)]
-        self.mark_skipped([p for p in paths if p not in self.skipped])
+        paths = [path for path in paths if self.is_source(path)]
+        self.read_attributes([p for p in paths if p not in self.skipped])
         return [path for path in paths if not self.skipped[path]]
 
-    def mark_skipped(self, paths: list[str]) -> None:
+    def folder_sources(self, folder: str) -> int:
+        """Source files directly inside a folder, flat-folder ones aside."""
+        sources = self.sources(self.files_in(folder))
+        return len([path for path in sources if not self.flat[path]])
+
+    def read_attributes(self, paths: list[str]) -> None:
         if not paths:
             return
         cached = ["--cached"] if self.staged_attributes else []
-        attributes = NOT_SOURCE_ATTRIBUTES
+        attributes = [*NOT_SOURCE_ATTRIBUTES, FLAT_FOLDER_ATTRIBUTE]
         args = ["check-attr", *cached, "-z", "--stdin", *attributes]
         listing = "\0".join(paths).encode() + b"\0"
         fields = nul_split(git(*args, stdin=listing))
         for path in paths:
             self.skipped[path] = False
+            self.flat[path] = False
         for i in range(0, len(fields), 3):
-            if fields[i + 2] in ("set", "true"):
-                self.skipped[fields[i]] = True
+            path, attribute, value = fields[i], fields[i + 1], fields[i + 2]
+            if value not in ("set", "true"):
+                continue
+            if attribute == FLAT_FOLDER_ATTRIBUTE:
+                self.flat[path] = True
+            else:
+                self.skipped[path] = True
 
 
 def empty_tree() -> str:
@@ -256,10 +309,10 @@ def violations(base: str | None) -> list[tuple[str | None, str]]:
         if was is None or folder_of(was) != folder_of(path):
             arrivals.add(folder_of(path))
     for folder in sorted(arrivals):
-        count = len(new.sources(new.files_in(folder)))
+        count = new.folder_sources(folder)
         if count <= FOLDER_LIMIT:
             continue
-        had = len(old.sources(old.files_in(folder)))
+        had = old.folder_sources(folder)
         if count > had:
             message = f"{folder}/: {count} source files directly inside"
             message += f"; the limit is {FOLDER_LIMIT}"

@@ -1,73 +1,22 @@
 # No source file ends a change over 1,200 lines and no folder over 20 source files, unless it was already that
 # long or full: longer files may only shrink and fuller folders only lose files (.github/source_limits.py, also
-# the pre-commit hook). Runs only when source files change. Master copy: the agent-setup repository's hooks/
+# the pre-commit hook). Master copy: the agent-setup repository's hooks/
 # folder; every repository has this file.
 name: Source limits
 
+# Every pull request and push: the job runs for pull requests and the default branch only (see `if`), so it
+# covers repositories whose default is not main or master, and no path filter can drift from what the check
+# counts as source. A skipped job costs nothing.
 on:
   push:
-    branches: [main, master]
-    paths: &source
-      - "**.py"
-      - "**.pyi"
-      - "**.pyx"
-      - "**.js"
-      - "**.jsx"
-      - "**.mjs"
-      - "**.cjs"
-      - "**.ts"
-      - "**.tsx"
-      - "**.mts"
-      - "**.cts"
-      - "**.vue"
-      - "**.svelte"
-      - "**.html"
-      - "**.htm"
-      - "**.css"
-      - "**.scss"
-      - "**.sass"
-      - "**.less"
-      - "**.cs"
-      - "**.java"
-      - "**.kt"
-      - "**.kts"
-      - "**.scala"
-      - "**.swift"
-      - "**.m"
-      - "**.mm"
-      - "**.go"
-      - "**.rs"
-      - "**.c"
-      - "**.h"
-      - "**.cc"
-      - "**.cpp"
-      - "**.cxx"
-      - "**.hpp"
-      - "**.hh"
-      - "**.rb"
-      - "**.php"
-      - "**.lua"
-      - "**.[rR]"
-      - "**.jl"
-      - "**.sh"
-      - "**.bash"
-      - "**.zsh"
-      - "**.ps1"
-      - "**.tf"
-      - "**.hcl"
-      - "**.dockerfile"
-      - "**.Dockerfile"
-      - "**/Dockerfile"
-      - "**/Dockerfile.*"
-      - .github/workflows/source-limits.yml
   pull_request:
-    paths: *source
 
 permissions:
   contents: read
 
 jobs:
   source-limits:
+    if: github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
