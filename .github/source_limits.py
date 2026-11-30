@@ -6,13 +6,14 @@ source files directly inside it, unless it was already that long or full:
 a longer file may only shrink, until it is split by responsibility, and a
 fuller folder may only lose files, until they are grouped into subfolders
 by domain or responsibility. A renamed file keeps the length it had.
-Source is code, markup, styles, SQL, YAML, TeX, build and infrastructure
-files and extensionless scripts with a #! line. Skipped: node_modules/,
-vendor/, third_party/, docs/, *.min.*, pnpm-lock.yaml and what
-.gitattributes marks linguist-vendored, linguist-generated or
-linguist-documentation. Files a tool keeps in one flat folder
-(migrations) can be marked flat-folder:
-they keep the line limit but do not count toward their folder. Agents
+Source is code, markup, styles, SQL, YAML, TOML, XML, TeX, notebooks (their
+code cells), Unity shaders and UI, build and infrastructure files and
+extensionless scripts with a #! line. Skipped: hidden tool config
+(.name), node_modules/, vendor/, third_party/, docs/, *.min.*,
+pnpm-lock.yaml and what .gitattributes marks linguist-vendored,
+linguist-generated or linguist-documentation. Files a tool keeps in one
+flat folder (migrations) can be marked flat-folder: they keep the line
+limit but do not count toward their folder. Agents
 read a long file in pieces and miss what is already in it, files grow
 where agents work and flat folders hide what exists, so these limits are
 checks rather than advice (user, 30 Nov 2026).
@@ -30,6 +31,7 @@ the agent-setup repository's hooks/ folder.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -94,10 +96,34 @@ SOURCE_SUFFIXES = {
     ".tex",
     ".sty",
     ".cls",
+    ".toml",
+    ".conf",
+    ".properties",
+    ".xml",
+    ".ipynb",
+    ".shader",
+    ".cginc",
+    ".hlsl",
+    ".glsl",
+    ".compute",
+    ".jslib",
+    ".jspre",
+    ".uxml",
+    ".uss",
+    ".tss",
+    ".asmdef",
+    ".asmref",
 }
 REGULAR_FILE_MODES = {"100644", "100755"}
 GENERATED_NAMES = {"pnpm-lock.yaml"}
-SOURCE_NAMES = {"dockerfile", "makefile", "gnumakefile"}
+SOURCE_NAMES = {
+    "dockerfile",
+    "makefile",
+    "gnumakefile",
+    "package.json",
+    "tsconfig.json",
+    "jsconfig.json",
+}
 SKIPPED_DIRS = {
     "node_modules",
     "vendor",
@@ -183,13 +209,37 @@ def source_by_name(path: str) -> bool | None:
     p = PurePosixPath(path)
     folders = {part.lower() for part in p.parts[:-1]}
     name = p.name.lower()
-    if SKIPPED_DIRS & folders or ".min." in name or name in GENERATED_NAMES:
+    if SKIPPED_DIRS & folders or name in GENERATED_NAMES:
+        return False
+    if name.startswith(".") or ".min." in name:  # tool config, minified
         return False
     if name in SOURCE_NAMES or name.startswith("dockerfile."):
         return True
+    if name.startswith("tsconfig.") and name.endswith(".json"):
+        return True
     if p.suffix.lower() in SOURCE_SUFFIXES:
         return True
-    return None if not p.suffix and not name.startswith(".") else False
+    return None if not p.suffix else False
+
+
+def text_lines(data: bytes) -> int:
+    unterminated = 1 if data and not data.endswith(b"\n") else 0
+    return data.count(b"\n") + unterminated
+
+
+def notebook_code_lines(path: str, data: bytes) -> int:
+    """Lines of a notebook's code cells: saved outputs and prose aside."""
+    try:
+        cells = json.loads(data)["cells"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise GitError(f"{path} is not a readable notebook: {error}")
+    total = 0
+    for cell in cells:
+        if cell.get("cell_type") == "code":
+            source = cell.get("source", "")
+            text = "".join(source) if isinstance(source, list) else source
+            total += text_lines(text.encode())
+    return total
 
 
 def folder_of(path: str) -> str:
@@ -225,8 +275,9 @@ class Snapshot:
         data = self.read(path)
         if b"\0" in data:
             return None
-        unterminated = 1 if data and not data.endswith(b"\n") else 0
-        return data.count(b"\n") + unterminated
+        if path.lower().endswith(".ipynb"):
+            return notebook_code_lines(path, data)
+        return text_lines(data)
 
     def files_in(self, folder: str) -> list[str]:
         """The files directly inside a folder ("." is the root)."""
