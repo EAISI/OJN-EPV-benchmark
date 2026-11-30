@@ -21,8 +21,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Only the script is checked out and only the blobs of changed source files are fetched (on
+        # demand), so licensed data a repository tracks never reaches the hosted runner.
         with:
           fetch-depth: 2
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/source_limits.py
       - name: No file over 1,200 lines or folder over 20 source files grows
         shell: bash
         env:
@@ -34,6 +40,6 @@ jobs:
             base=HEAD^1
           else
             base=$BEFORE
-            git fetch --no-tags --depth=1 origin "$base"
+            git fetch --no-tags --depth=1 --filter=blob:none origin "$base"
           fi
           python3 .github/source_limits.py "$base"
