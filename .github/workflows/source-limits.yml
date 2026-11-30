@@ -1,0 +1,90 @@
+# No source file ends a change over 1,200 lines and no folder over 20 source files, unless it was already that
+# long or full: longer files may only shrink and fuller folders only lose files (.github/source_limits.py, also
+# the pre-commit hook). Runs only when source files change. Master copy: the agent-setup repository's hooks/
+# folder; every repository has this file.
+name: Source limits
+
+on:
+  push:
+    branches: [main, master]
+    paths: &source
+      - "**.py"
+      - "**.pyi"
+      - "**.pyx"
+      - "**.js"
+      - "**.jsx"
+      - "**.mjs"
+      - "**.cjs"
+      - "**.ts"
+      - "**.tsx"
+      - "**.mts"
+      - "**.cts"
+      - "**.vue"
+      - "**.svelte"
+      - "**.html"
+      - "**.htm"
+      - "**.css"
+      - "**.scss"
+      - "**.sass"
+      - "**.less"
+      - "**.cs"
+      - "**.java"
+      - "**.kt"
+      - "**.kts"
+      - "**.scala"
+      - "**.swift"
+      - "**.m"
+      - "**.mm"
+      - "**.go"
+      - "**.rs"
+      - "**.c"
+      - "**.h"
+      - "**.cc"
+      - "**.cpp"
+      - "**.cxx"
+      - "**.hpp"
+      - "**.hh"
+      - "**.rb"
+      - "**.php"
+      - "**.lua"
+      - "**.[rR]"
+      - "**.jl"
+      - "**.sh"
+      - "**.bash"
+      - "**.zsh"
+      - "**.ps1"
+      - "**.tf"
+      - "**.hcl"
+      - "**.dockerfile"
+      - "**.Dockerfile"
+      - "**/Dockerfile"
+      - "**/Dockerfile.*"
+      - .github/workflows/source-limits.yml
+  pull_request:
+    paths: *source
+
+permissions:
+  contents: read
+
+jobs:
+  source-limits:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: No file over 1,200 lines or folder over 20 source files grows
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # A pull request is checked out as its merge commit: its first parent is the base branch.
+          if [ "$EVENT" = pull_request ]; then
+            base=HEAD^1
+          else
+            base=$BEFORE
+            git fetch --no-tags --depth=1 origin "$base"
+          fi
+          python3 .github/source_limits.py "$base"

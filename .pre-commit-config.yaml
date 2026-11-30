@@ -1,0 +1,11 @@
+# Pre-commit hooks: run `pre-commit install` once per clone.
+repos:
+  - repo: local
+    hooks:
+      - id: source-limits
+        name: No file over 1,200 lines or folder over 20 source files grows
+        entry: python3 .github/source_limits.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
