@@ -241,7 +241,8 @@ def notebook_code_lines(path: str, data: bytes) -> int:
     try:
         cells = json.loads(data)["cells"]
     except (ValueError, KeyError, TypeError) as error:
-        raise GitError(f"{path} is not a readable notebook: {error}")
+        message = f"{path} is not a readable notebook: {error}"
+        raise GitError(message) from error
     total = 0
     for cell in cells:
         if cell.get("cell_type") == "code":
@@ -343,7 +344,7 @@ def violations(base: str | None) -> list[tuple[str | None, str]]:
     elif resolves(base):
         old_rev = base
     else:
-        raise GitError(f"base commit {base} is not in this clone; fetch it")
+        raise GitError(f"base commit {base} is not in this clone, fetch it")
     old = Snapshot(old_rev, staged)
     new = Snapshot(None if staged else "HEAD", staged)
     changed = changed_files(old_rev, staged)
@@ -358,7 +359,7 @@ def violations(base: str | None) -> list[tuple[str | None, str]]:
             continue
         had = old.line_count(was) if was else None
         if lines > (had or 0):
-            message = f"{path}: {lines} lines; the limit is {LINE_LIMIT}"
+            message = f"{path}: {lines} lines, over the limit of {LINE_LIMIT}"
             if had:
                 message += f", and a longer file may only shrink (had {had})"
             found.append((path, message))
@@ -373,7 +374,7 @@ def violations(base: str | None) -> list[tuple[str | None, str]]:
         had = old.folder_sources(folder)
         if count > had:
             message = f"{folder}/: {count} source files directly inside"
-            message += f"; the limit is {FOLDER_LIMIT}"
+            message += f", over the limit of {FOLDER_LIMIT}"
             if had > FOLDER_LIMIT:
                 message += f", and a fuller folder may only shrink (had {had})"
             found.append((None, message))
