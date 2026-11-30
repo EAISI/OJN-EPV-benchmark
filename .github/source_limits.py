@@ -5,10 +5,13 @@ No source file may end a change over 1,200 lines and no folder over 20
 source files directly inside it, unless it was already that long or full:
 a longer file may only shrink, until it is split by responsibility, and a
 fuller folder may only lose files, until they are grouped into subfolders
-by domain or responsibility. A renamed file keeps the length it had.
+by domain or responsibility.
 Source is code, markup, styles, SQL, YAML, TOML, XML, TeX, notebooks (their
-code cells), Unity shaders and UI, build and infrastructure files and
-extensionless scripts with a #! line. Skipped: hidden tool config
+code cells, measured by the pre-commit hook only, since saved outputs can
+hold licensed data), Unity shaders and UI, build and infrastructure files
+and executable files without a suffix. Only the contents of changed source
+files are read, so a blobless CI clone never fetches data. A moved file
+keeps its length only when moved unchanged. Skipped: hidden tool config
 (.name), node_modules/, vendor/, third_party/, docs/, *.min.*,
 pnpm-lock.yaml and what .gitattributes marks linguist-vendored,
 linguist-generated or linguist-documentation. Files a tool keeps in one
@@ -114,7 +117,8 @@ SOURCE_SUFFIXES = {
     ".asmdef",
     ".asmref",
 }
-REGULAR_FILE_MODES = {"100644", "100755"}
+EXECUTABLE_MODE = "100755"
+REGULAR_FILE_MODES = {"100644", EXECUTABLE_MODE}
 GENERATED_NAMES = {"pnpm-lock.yaml"}
 SOURCE_NAMES = {
     "dockerfile",
@@ -172,40 +176,45 @@ def nul_split(data: bytes) -> list[str]:
 def changed_files(
     old_rev: str,
     staged: bool,
-) -> list[tuple[str | None, str]]:
-    """(old path, None when added; new path) of each changed regular file.
+) -> list[tuple[str | None, str, str]]:
+    """(old path, None when added; new path; new mode) of each changed
+    regular file.
 
-    Submodule pointers and symbolic links are not files to measure.
+    Git's similarity rename detection reads the content of every added and
+    deleted file, data included, so only exact moves (same content) are
+    paired, from the tree entries alone. Submodule pointers and symbolic
+    links are not files to measure.
     """
-    args = ["diff", "--no-ext-diff", "-z", "--raw", "-M"]
-    args.append("--diff-filter=AMR")
+    args = ["diff", "--no-ext-diff", "-z", "--raw", "--no-renames"]
+    args.append("--diff-filter=ADMT")
     args += ["--cached", old_rev] if staged else [old_rev, "HEAD"]
     fields = nul_split(git(*args))
-    changes: list[tuple[str | None, str]] = []
-    i = 0
-    while i < len(fields):
-        # ":old_mode new_mode old_sha new_sha status", then the path(s)
+    entries = []
+    deleted: dict[str, list[str]] = {}
+    for i in range(0, len(fields), 2):
+        # ":old_mode new_mode old_sha new_sha status", then the path
         meta = fields[i].split(" ")
-        old_mode, new_mode, status = meta[0][1:], meta[1], meta[4]
-        old: str | None
-        if status.startswith("R"):
-            old, new = fields[i + 1], fields[i + 2]
-            i += 3
-        else:
-            old = fields[i + 1] if status == "M" else None
-            new = fields[i + 1]
-            i += 2
-        if new_mode not in REGULAR_FILE_MODES:
-            continue
-        if old_mode not in REGULAR_FILE_MODES:
-            old = None
-        changes.append((old, new))
+        old_mode, new_mode = meta[0][1:], meta[1]
+        old_sha, new_sha, status = meta[2], meta[3], meta[4]
+        path = fields[i + 1]
+        if status == "D" and old_mode in REGULAR_FILE_MODES:
+            deleted.setdefault(old_sha, []).append(path)
+        elif new_mode in REGULAR_FILE_MODES:
+            entries.append((status, old_mode, new_mode, new_sha, path))
+    changes: list[tuple[str | None, str, str]] = []
+    for status, old_mode, new_mode, new_sha, path in entries:
+        old: str | None = None
+        if status == "A" and deleted.get(new_sha):
+            old = deleted[new_sha].pop(0)  # moved unchanged
+        elif status != "A" and old_mode in REGULAR_FILE_MODES:
+            old = path
+        changes.append((old, path, new_mode))
     return changes
 
 
-def source_by_name(path: str) -> bool | None:
-    """Whether a path is source by its name; None for a file without a
-    suffix, which is source when it starts with a #! line."""
+def is_source(path: str, mode: str) -> bool:
+    """Whether a file is source, by its name and, for a file without a
+    suffix, its executable bit (a script); never by reading it."""
     p = PurePosixPath(path)
     folders = {part.lower() for part in p.parts[:-1]}
     name = p.name.lower()
@@ -219,7 +228,7 @@ def source_by_name(path: str) -> bool | None:
         return True
     if p.suffix.lower() in SOURCE_SUFFIXES:
         return True
-    return None if not p.suffix else False
+    return not p.suffix and mode == EXECUTABLE_MODE
 
 
 def text_lines(data: bytes) -> int:
@@ -258,12 +267,6 @@ class Snapshot:
     def blob(self, path: str) -> str:
         return f":{path}" if self.rev is None else f"{self.rev}:{path}"
 
-    def is_source(self, path: str) -> bool:
-        by_name = source_by_name(path)
-        if by_name is not None:
-            return by_name
-        return self.read(path).startswith(b"#!")
-
     def read(self, path: str) -> bytes:
         return git("cat-file", "blob", self.blob(path))
 
@@ -279,24 +282,26 @@ class Snapshot:
             return notebook_code_lines(path, data)
         return text_lines(data)
 
-    def files_in(self, folder: str) -> list[str]:
-        """The files directly inside a folder ("." is the root)."""
+    def files_in(self, folder: str) -> list[tuple[str, str]]:
+        """(path, mode) of the files directly inside a folder ("." is the
+        root)."""
         spec = [] if folder == "." else ["--", f"{folder}/"]
         if self.rev is None:
             entries = nul_split(git("ls-files", "-z", "-s", *spec))
         else:
             entries = nul_split(git("ls-tree", "-z", self.rev, *spec))
-        paths = []
+        files = []
         for entry in entries:
             # "mode sha stage" (index) or "mode type sha" (tree), tab, path
             info, path = entry.split("\t", 1)
-            if info.split(" ")[0] in REGULAR_FILE_MODES:
-                paths.append(path)
-        return [path for path in paths if folder_of(path) == folder]
+            mode = info.split(" ")[0]
+            if mode in REGULAR_FILE_MODES and folder_of(path) == folder:
+                files.append((path, mode))
+        return files
 
-    def sources(self, paths: list[str]) -> list[str]:
-        """The paths that are source: not skipped by name or attribute."""
-        paths = [path for path in paths if self.is_source(path)]
+    def sources(self, files: list[tuple[str, str]]) -> list[str]:
+        """The paths that are source: by name and mode, then attributes."""
+        paths = [path for path, mode in files if is_source(path, mode)]
         self.read_attributes([p for p in paths if p not in self.skipped])
         return [path for path in paths if not self.skipped[path]]
 
@@ -341,11 +346,13 @@ def violations(base: str | None) -> list[tuple[str | None, str]]:
         raise GitError(f"base commit {base} is not in this clone; fetch it")
     old = Snapshot(old_rev, staged)
     new = Snapshot(None if staged else "HEAD", staged)
-    changes = changed_files(old_rev, staged)
-    sources = set(new.sources([path for _, path in changes]))
-    changes = [(was, path) for was, path in changes if path in sources]
+    changed = changed_files(old_rev, staged)
+    sources = set(new.sources([(path, mode) for _, path, mode in changed]))
+    changes = [(was, path) for was, path, _ in changed if path in sources]
     found: list[tuple[str | None, str]] = []
     for was, path in changes:
+        if not staged and path.lower().endswith(".ipynb"):
+            continue  # saved outputs may hold licensed data: local only
         lines = new.line_count(path)
         if lines is None or lines <= LINE_LIMIT:
             continue
