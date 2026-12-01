@@ -20,6 +20,9 @@ limit but do not count toward their folder. Agents
 read a long file in pieces and miss what is already in it, files grow
 where agents work and flat folders hide what exists, so these limits are
 checks rather than advice (user, 30 Nov 2026).
+An AGENTS.md, in any folder, may not end a change over 150 lines or 12,000
+characters unless it already was, and then only shrink: every agent loads
+it into every call (user, 1 Dec 2026).
 
   python3 .github/source_limits.py       staged changes against HEAD
                                          (the pre-commit hook)
@@ -42,6 +45,9 @@ from pathlib import PurePosixPath
 
 LINE_LIMIT = 1200
 FOLDER_LIMIT = 20
+AGENTS_NAME = "AGENTS.md"
+AGENTS_LINE_LIMIT = 150
+AGENTS_CHAR_LIMIT = 12_000
 SOURCE_SUFFIXES = {
     ".py",
     ".pyi",
@@ -148,6 +154,13 @@ HINT = (
     f"of at most {FOLDER_LIMIT} by domain or responsibility, moving code in "
     "a commit of its own. Vendored or generated code: mark it "
     "linguist-vendored or linguist-generated in .gitattributes."
+)
+
+
+AGENTS_HINT = (
+    f"Keep an {AGENTS_NAME} to what an agent cannot discover from the "
+    "repository; move procedures, findings and history to the docs it "
+    "links."
 )
 
 
@@ -332,6 +345,36 @@ class Snapshot:
                 self.skipped[path] = True
 
 
+def agents_sizes(snapshot: Snapshot, path: str) -> tuple[int, int]:
+    """(lines, characters) of an AGENTS.md."""
+    data = snapshot.read(path)
+    return text_lines(data), len(data.decode("utf-8", errors="replace"))
+
+
+def agents_violations(
+    old: Snapshot, new: Snapshot, changed: list[tuple[str | None, str, str]]
+) -> list[tuple[str | None, str]]:
+    """An AGENTS.md over a limit that it was not already over by as much."""
+    found: list[tuple[str | None, str]] = []
+    for was, path, _ in changed:
+        p = PurePosixPath(path)
+        folders = {part.lower() for part in p.parts[:-1]}
+        if p.name != AGENTS_NAME or SKIPPED_DIRS & folders:
+            continue
+        sizes = agents_sizes(new, path)
+        had = agents_sizes(old, was) if was else (0, 0)
+        limits = (AGENTS_LINE_LIMIT, AGENTS_CHAR_LIMIT)
+        for size, before, limit, unit in zip(
+            sizes, had, limits, ("lines", "characters"), strict=True
+        ):
+            if size > limit and size > before:
+                message = f"{path}: {size} {unit}, over the limit of {limit}"
+                if before > limit:
+                    message += f", and it may only shrink (had {before})"
+                found.append((path, message))
+    return found
+
+
 def empty_tree() -> str:
     return git("hash-object", "-t", "tree", "--stdin").decode().strip()
 
@@ -378,7 +421,7 @@ def violations(base: str | None) -> list[tuple[str | None, str]]:
             if had > FOLDER_LIMIT:
                 message += f", and a fuller folder may only shrink (had {had})"
             found.append((None, message))
-    return found
+    return found + agents_violations(old, new, changed)
 
 
 def main(argv: list[str]) -> int:
@@ -399,8 +442,11 @@ def main(argv: list[str]) -> int:
             print(f"::error{where}::{message}")
         else:
             print(message)
-    if found:
+    agents = [p for p, _ in found if p and p.split("/")[-1] == AGENTS_NAME]
+    if len(agents) < len(found):
         print(HINT)
+    if agents:
+        print(AGENTS_HINT)
     return 1 if found else 0
 
 
