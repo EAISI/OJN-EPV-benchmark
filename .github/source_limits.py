@@ -20,9 +20,9 @@ limit but do not count toward their folder. Agents
 read a long file in pieces and miss what is already in it, files grow
 where agents work and flat folders hide what exists, so these limits are
 checks rather than advice (user, 30 Nov 2026).
-An AGENTS.md, in any folder, may not end a change over 150 lines or 12,000
-characters unless it already was, and then only shrink: every agent loads
-it into every call (user, 1 Dec 2026).
+An AGENTS.md, in any folder but third-party ones, may not end a change over
+150 lines or 12,000 characters unless it already was, and then only shrink:
+every agent loads it into every call (user, 1 Dec 2026).
 
   python3 .github/source_limits.py       staged changes against HEAD
                                          (the pre-commit hook)
@@ -46,6 +46,8 @@ from pathlib import PurePosixPath
 LINE_LIMIT = 1200
 FOLDER_LIMIT = 20
 AGENTS_NAME = "AGENTS.md"
+# An AGENTS.md is checked in every folder but those holding others' code.
+THIRD_PARTY_DIRS = {"node_modules", "vendor", "third_party", "thirdparty"}
 AGENTS_LINE_LIMIT = 150
 AGENTS_CHAR_LIMIT = 12_000
 SOURCE_SUFFIXES = {
@@ -359,13 +361,17 @@ def agents_violations(
     for was, path, _ in changed:
         p = PurePosixPath(path)
         folders = {part.lower() for part in p.parts[:-1]}
-        if p.name != AGENTS_NAME or SKIPPED_DIRS & folders:
+        if p.name != AGENTS_NAME or THIRD_PARTY_DIRS & folders:
             continue
         sizes = agents_sizes(new, path)
         had = agents_sizes(old, was) if was else (0, 0)
         limits = (AGENTS_LINE_LIMIT, AGENTS_CHAR_LIMIT)
         for size, before, limit, unit in zip(
-            sizes, had, limits, ("lines", "characters"), strict=True
+            sizes,
+            had,
+            limits,
+            ("lines", "characters"),
+            strict=True,
         ):
             if size > limit and size > before:
                 message = f"{path}: {size} {unit}, over the limit of {limit}"
